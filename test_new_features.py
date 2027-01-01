@@ -151,6 +151,7 @@ def test_image_folder_processing():
 class FakeModel:
     """Stands in for YOLO: finds one person and one car in every image"""
     names = {0: "person", 1: "car"}
+    overrides = {"imgsz": 1024}  # Trained at this size
     
     def __init__(self, model_path):
         pass
@@ -240,11 +241,15 @@ def test_video_tracking():
             return player
         
         # 2 seconds of video at 5 detections per second, however fast the computer is
-        player = play(detection_size=960)
+        player = play()
         calls = player.model.calls
         assert len(calls) == 10, f"{len(calls)} detections instead of 10"
         assert all(abs(fps - 5.0) < 0.01 for fps, _ in calls), "The tracker got the wrong time between detections"
-        assert all(args["imgsz"] == 960 and args["tracker"] == "ultralytics-tracker.yaml" for _, args in calls)
+        assert all(args["imgsz"] == 1024 and args["tracker"] == "ultralytics-tracker.yaml" for _, args in calls)
+        
+        # A selected size wins over the trained one
+        assert all(args["imgsz"] == 960 for _, args in play(detection_size="960").model.calls)
+        assert app.get_detection_size(SimpleNamespace(overrides={})) == 640, "No default size"
         
         # SORT when selected, and when the installed Ultralytics does not have the newer tracker
         assert play(tracker_name="SORT").tracker is not None

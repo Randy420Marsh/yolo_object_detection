@@ -35,7 +35,7 @@ When enabled, the system will search for images in all subfolders recursively, m
 
 ## Detection and Tracking
 
-- **Detection Size** (640, 960, 1280): the size YOLO looks at each frame in. Larger finds more small and distant objects, but takes longer. It starts at 960 with an NVIDIA GPU and at 640 without. It replaces Input Scale, which made no detection faster: YOLO resized every frame to 640 anyway.
+- **Detection Size** (Auto, 640, 960, 1280): the size YOLO looks at each frame in. Auto reads the size the loaded model was trained at. A larger size can find more small and distant objects, but takes longer. It replaces Input Scale, which made no detection faster: YOLO resized every frame to 640 anyway.
 - **Tracker**: the Ultralytics Tracker compares movement and appearance, so objects keep their ID more often when they are hidden or move fast. SORT is still there, and is used when the installed Ultralytics is too old (`pip install -U ultralytics`).
 - **Detection FPS** counts in video time for video files, so the same frames are detected on a slow and on a fast computer.
 - Any YOLO detection model works. `yolo26s.pt` is a newer general model of about the same size as `yolo11s.pt`.

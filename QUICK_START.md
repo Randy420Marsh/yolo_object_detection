@@ -46,7 +46,7 @@ python main.py
 ## 🔧 Configuration Tips
 
 ### For Best Performance
-1. **Detection Size**: 960 or 1280 finds more small objects, 640 is fastest
+1. **Detection Size**: Auto uses the size your model was trained at, a larger one can find more small objects
 2. **Detection FPS**: Start with 5.0 FPS, adjust as needed
 3. **Confidence**: 0.3-0.5 for balanced accuracy/speed
 4. **Crop Mode**: Square for consistent output sizes

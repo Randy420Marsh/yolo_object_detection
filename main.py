@@ -132,7 +132,15 @@ def parse_scale_string(scale_str, default_width=512, default_height=512):
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp')
 
 # Sizes YOLO can look at a frame in. Larger finds smaller objects and takes longer.
-DETECTION_SIZES = ("640", "960", "1280")
+# Auto takes the size the loaded model was trained at.
+DETECTION_SIZES = ("Auto", "640", "960", "1280")
+
+def get_detection_size(model, selected="Auto"):
+    """Get the detection size in pixels: the selected one, or for Auto the size the model was trained at"""
+    if selected != "Auto":
+        return int(selected)
+    trained_size = getattr(model, 'overrides', {}).get('imgsz')  # Ultralytics reads it from the model file
+    return trained_size or 640  # 640 is the YOLO default, for files that do not say
 
 # Object trackers: GUI name -> Ultralytics tracker config, or None for the old SORT in sort.py
 TRACKERS = {
@@ -377,11 +385,11 @@ class DetectionGUI:
         
         # Detection size
         ttk.Label(left_frame, text="Detection Size:").grid(row=row, column=0, sticky=tk.W)
-        self.detection_size_var = tk.StringVar(value="960" if torch.cuda.is_available() else "640")
+        self.detection_size_var = tk.StringVar(value=DETECTION_SIZES[0])
         detection_size_combo = ttk.Combobox(left_frame, textvariable=self.detection_size_var,
                                             values=DETECTION_SIZES, state="readonly", width=15)
         detection_size_combo.grid(row=row, column=1, sticky=tk.W, padx=(10, 0))
-        ttk.Label(left_frame, text="(larger finds smaller objects, but is slower)").grid(row=row, column=2, sticky=tk.W, padx=(10, 0))
+        ttk.Label(left_frame, text="(Auto = the size the model was trained at)").grid(row=row, column=2, sticky=tk.W, padx=(10, 0))
         row += 1
         
         # Object tracker
@@ -921,7 +929,7 @@ class DetectionGUI:
         # Start sample detection thread
         self.sample_thread = Thread(target=self._run_sample_detection, args=(
             self.input_type_var.get(), self._get_video_source(), self.model_path_var.get(),
-            confidence_threshold, int(self.detection_size_var.get()), self.recursive_subfolders_var.get()))
+            confidence_threshold, self.detection_size_var.get(), self.recursive_subfolders_var.get()))
         self.sample_thread.daemon = True
         self.sample_thread.start()
         
@@ -988,7 +996,7 @@ class DetectionGUI:
                         break
                         
                 # Run detection
-                results = model(frame, imgsz=detection_size, conf=confidence_threshold, verbose=False)
+                results = model(frame, imgsz=get_detection_size(model, detection_size), conf=confidence_threshold, verbose=False)
                 
                 # Process results
                 for result in results:
@@ -1293,7 +1301,7 @@ class DetectionGUI:
             crop_mode=self.crop_mode_var.get(),
             save_cropped=self.save_cropped_var.get(),
             save_frames=self.save_frames_var.get(),
-            detection_size=int(self.detection_size_var.get()),
+            detection_size=self.detection_size_var.get(),
             tracker_name=self.tracker_var.get(),
             display_scale_factor=self.display_scale_var.get(),
             display_source=self.display_var.get(),
@@ -1431,7 +1439,7 @@ class VideoPlayer:
     def __init__(self, video_source, input_type, model_path, confidence_threshold=0.3, 
                  output_dir="./output", detection_fps=1.0, filter_classes=None, 
                  crop_mode="square", save_cropped=True, save_frames=True,
-                 detection_size=640, tracker_name="Ultralytics Tracker", display_scale_factor=0.5,
+                 detection_size="Auto", tracker_name="Ultralytics Tracker", display_scale_factor=0.5,
                  status_callback=None, stop_event=None, performance_callback=None,
                  display_source=":0.0", rtmp_url="rtmp://localhost/live/stream",
                  track_specific_objects=False, track_object_classes=None,
@@ -1695,7 +1703,11 @@ class VideoPlayer:
         
         # Load model with optimizations
         self.model = YOLO(self.model_path)
-        self.predict_args = dict(imgsz=self.detection_size, conf=self.confidence_threshold,
+        detection_size = get_detection_size(self.model, self.detection_size)
+        if self.status_callback:
+            source = "the size the model was trained at" if self.detection_size == "Auto" else "selected"
+            self.status_callback(f"Detection size: {detection_size} ({source})", "info")
+        self.predict_args = dict(imgsz=detection_size, conf=self.confidence_threshold,
                                  device=self.device, verbose=False)
         if self.device.type == 'cuda':
             # Half precision has to be asked for in every call, model.half() is undone by the next one
