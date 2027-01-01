@@ -1,6 +1,8 @@
 import numpy as np
 import cv2
+import ultralytics
 from ultralytics import YOLO
+from ultralytics.utils import DEFAULT_CFG_DICT
 from sort import sort
 import torch
 import time
@@ -128,6 +130,20 @@ def parse_scale_string(scale_str, default_width=512, default_height=512):
 
 # Supported image extensions for image folders
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp')
+
+# Sizes YOLO can look at a frame in. Larger finds smaller objects and takes longer.
+DETECTION_SIZES = ("640", "960", "1280")
+
+# Object trackers: GUI name -> Ultralytics tracker config, or None for the old SORT in sort.py
+TRACKERS = {
+    "Ultralytics Tracker": "ultralytics-tracker.yaml",
+    "SORT": None,
+}
+
+def tracker_available(name):
+    """Check if the installed Ultralytics version has this tracker"""
+    config = TRACKERS[name]
+    return config is None or (Path(ultralytics.__file__).parent / "cfg" / "trackers" / config).exists()
 
 def find_image_files(folder, recursive=False):
     """Find image files in a folder (any case of extension), sorted for a consistent order"""
@@ -359,12 +375,21 @@ class DetectionGUI:
         ttk.Label(left_frame, text="Performance Settings:", font=("Arial", 12, "bold")).grid(row=row, column=0, sticky=tk.W, pady=(20, 5))
         row += 1
         
-        # Input scale factor
-        ttk.Label(left_frame, text="Input Scale:").grid(row=row, column=0, sticky=tk.W)
-        self.input_scale_var = tk.DoubleVar(value=0.5)
-        input_scale_scale = ttk.Scale(left_frame, from_=0.1, to=1.0, variable=self.input_scale_var, orient='horizontal', length=200)
-        input_scale_scale.grid(row=row, column=1, sticky=tk.W, padx=(10, 0))
-        ttk.Label(left_frame, text="(0.1 = 10% size, 1.0 = full size)").grid(row=row, column=2, sticky=tk.W, padx=(10, 0))
+        # Detection size
+        ttk.Label(left_frame, text="Detection Size:").grid(row=row, column=0, sticky=tk.W)
+        self.detection_size_var = tk.StringVar(value="960" if torch.cuda.is_available() else "640")
+        detection_size_combo = ttk.Combobox(left_frame, textvariable=self.detection_size_var,
+                                            values=DETECTION_SIZES, state="readonly", width=15)
+        detection_size_combo.grid(row=row, column=1, sticky=tk.W, padx=(10, 0))
+        ttk.Label(left_frame, text="(larger finds smaller objects, but is slower)").grid(row=row, column=2, sticky=tk.W, padx=(10, 0))
+        row += 1
+        
+        # Object tracker
+        ttk.Label(left_frame, text="Tracker:").grid(row=row, column=0, sticky=tk.W)
+        self.tracker_var = tk.StringVar(value=next(iter(TRACKERS)))
+        tracker_combo = ttk.Combobox(left_frame, textvariable=self.tracker_var,
+                                     values=list(TRACKERS), state="readonly", width=20)
+        tracker_combo.grid(row=row, column=1, sticky=tk.W, padx=(10, 0))
         row += 1
         
         # Display scale factor
@@ -381,7 +406,7 @@ class DetectionGUI:
         
         # Preprocessing scaling options
         ttk.Label(left_frame, text="Preprocess Scaling:").grid(row=row, column=0, sticky=tk.W)
-        self.preprocess_scale_var = tk.StringVar(value="auto")
+        self.preprocess_scale_var = tk.StringVar(value="none")
         preprocess_combo = ttk.Combobox(left_frame, textvariable=self.preprocess_scale_var, 
                                        values=["auto", "512x512", "512x768", "768x512", "1024x1024", "custom", "none"], 
                                        state="readonly", width=15)
@@ -405,7 +430,7 @@ class DetectionGUI:
         
         # Postprocessing scaling options
         ttk.Label(left_frame, text="Postprocess Scaling:").grid(row=row, column=0, sticky=tk.W)
-        self.postprocess_scale_var = tk.StringVar(value="auto")
+        self.postprocess_scale_var = tk.StringVar(value="original")
         postprocess_combo = ttk.Combobox(left_frame, textvariable=self.postprocess_scale_var, 
                                         values=["auto", "512x512", "512x768", "768x512", "1024x1024", "custom", "original"], 
                                         state="readonly", width=15)
@@ -896,7 +921,7 @@ class DetectionGUI:
         # Start sample detection thread
         self.sample_thread = Thread(target=self._run_sample_detection, args=(
             self.input_type_var.get(), self._get_video_source(), self.model_path_var.get(),
-            confidence_threshold, self.input_scale_var.get(), self.recursive_subfolders_var.get()))
+            confidence_threshold, int(self.detection_size_var.get()), self.recursive_subfolders_var.get()))
         self.sample_thread.daemon = True
         self.sample_thread.start()
         
@@ -912,7 +937,7 @@ class DetectionGUI:
         return self.video_path_var.get()
         
     def _run_sample_detection(self, input_type, video_source, model_path, confidence_threshold,
-                              input_scale, recursive_subfolders):
+                              detection_size, recursive_subfolders):
         """Run sample detection for 3 seconds to identify objects"""
         cap = None
         sct = None
@@ -962,16 +987,8 @@ class DetectionGUI:
                     if not ret:
                         break
                         
-                # Scale frame for detection
-                if input_scale != 1.0:
-                    h, w = frame.shape[:2]
-                    new_h, new_w = int(h * input_scale), int(w * input_scale)
-                    frame_scaled = cv2.resize(frame, (new_w, new_h))
-                else:
-                    frame_scaled = frame
-                    
                 # Run detection
-                results = model(frame_scaled, verbose=False)
+                results = model(frame, imgsz=detection_size, conf=confidence_threshold, verbose=False)
                 
                 # Process results
                 for result in results:
@@ -1276,7 +1293,8 @@ class DetectionGUI:
             crop_mode=self.crop_mode_var.get(),
             save_cropped=self.save_cropped_var.get(),
             save_frames=self.save_frames_var.get(),
-            input_scale_factor=self.input_scale_var.get(),
+            detection_size=int(self.detection_size_var.get()),
+            tracker_name=self.tracker_var.get(),
             display_scale_factor=self.display_scale_var.get(),
             display_source=self.display_var.get(),
             rtmp_url=self.rtmp_url_var.get(),
@@ -1413,11 +1431,11 @@ class VideoPlayer:
     def __init__(self, video_source, input_type, model_path, confidence_threshold=0.3, 
                  output_dir="./output", detection_fps=1.0, filter_classes=None, 
                  crop_mode="square", save_cropped=True, save_frames=True,
-                 input_scale_factor=0.5, display_scale_factor=0.5,
+                 detection_size=640, tracker_name="Ultralytics Tracker", display_scale_factor=0.5,
                  status_callback=None, stop_event=None, performance_callback=None,
                  display_source=":0.0", rtmp_url="rtmp://localhost/live/stream",
                  track_specific_objects=False, track_object_classes=None,
-                 preprocess_scale="auto", postprocess_scale="auto",
+                 preprocess_scale="none", postprocess_scale="original",
                  custom_preprocess_dims=(512, 512), custom_postprocess_dims=(512, 512),
                  use_gpu_scaling=True, maintain_aspect_ratio=True,
                  recursive_subfolders=False):
@@ -1433,7 +1451,8 @@ class VideoPlayer:
         self.crop_mode = crop_mode
         self.save_cropped = save_cropped
         self.save_frames = save_frames
-        self.input_scale_factor = input_scale_factor
+        self.detection_size = detection_size
+        self.tracker_name = tracker_name
         self.display_scale_factor = display_scale_factor
         self.status_callback = status_callback
         self.stop_event = stop_event
@@ -1468,7 +1487,6 @@ class VideoPlayer:
         self.seek_position = 0
         
         # Performance optimization
-        self.input_interpolation = cv2.INTER_AREA
         self.display_interpolation = cv2.INTER_LINEAR
         
         # Output directories
@@ -1499,7 +1517,9 @@ class VideoPlayer:
         self.saved_frames = 0
         
         # Detection rate control
-        self.last_detection_time = 0
+        self.last_detection_time = None
+        self.last_detection_frame = None
+        self.detection_interval = 1.0 / detection_fps  # Seconds between the last two detections
         
         # Parse filter classes
         if filter_classes:
@@ -1675,15 +1695,17 @@ class VideoPlayer:
         
         # Load model with optimizations
         self.model = YOLO(self.model_path)
+        self.predict_args = dict(imgsz=self.detection_size, conf=self.confidence_threshold,
+                                 device=self.device, verbose=False)
         if self.device.type == 'cuda':
+            # Half precision has to be asked for in every call, model.half() is undone by the next one
+            # Newer Ultralytics versions call the setting quantize=16
+            self.predict_args.update({'quantize': 16} if 'quantize' in DEFAULT_CFG_DICT else {'half': True})
             self.model.to(self.device)
-            # Enable all GPU optimizations for RTX 2070S
+            # Enable GPU optimizations
             try:
-                # Enable TensorRT for better performance
+                # Merge layers for faster inference
                 self.model.fuse()
-                # Enable half precision for faster inference
-                if hasattr(self.model, 'half'):
-                    self.model.half()
                 # Enable CUDA optimizations
                 torch.backends.cudnn.benchmark = True
                 torch.backends.cudnn.deterministic = False
@@ -1697,7 +1719,7 @@ class VideoPlayer:
                 if hasattr(torch.backends.cuda, 'enable_math_sdp'):
                     torch.backends.cuda.enable_math_sdp(True)
                 if self.status_callback:
-                    self.status_callback("GPU optimizations enabled: TensorRT, FP16, cuDNN benchmark, Flash Attention", "success")
+                    self.status_callback("GPU optimizations enabled: FP16, cuDNN benchmark, Flash Attention", "success")
             except Exception as e:
                 if self.status_callback:
                     self.status_callback(f"Some GPU optimizations failed: {e}", "error")
@@ -1724,8 +1746,23 @@ class VideoPlayer:
                 self.status_callback(f"Error loading class names: {e}", "error")
         
     def _initialize_tracker(self):
-        """Initialize SORT tracker"""
-        self.tracker = sort()
+        """Initialize the selected object tracker"""
+        if not tracker_available(self.tracker_name):
+            if self.status_callback:
+                self.status_callback(f"{self.tracker_name} needs a newer Ultralytics, using SORT instead. "
+                                     "Update with: pip install -U ultralytics", "warning")
+            self.tracker_name = "SORT"
+        
+        self.tracker_config = TRACKERS[self.tracker_name]
+        self.tracker = sort() if self.tracker_config is None else None
+        if self.tracker_config and not self.image_processing_mode:
+            # Ultralytics assumes 30 detections per second for single frames. The tracker predicts
+            # movement from the time between detections, so it has to get the real one.
+            self.model.add_callback("on_predict_batch_start", self._set_tracker_interval)
+        
+    def _set_tracker_interval(self, predictor):
+        """Tell the Ultralytics tracker how much time passed since the last detection"""
+        predictor.dataset.fps = 1.0 / self.detection_interval
         
     def _should_process_detection(self):
         """Check if we should process detection based on FPS limit"""
@@ -1733,11 +1770,41 @@ class VideoPlayer:
         if self.image_processing_mode:
             return True
             
-        current_time = time.time()
-        if current_time - self.last_detection_time >= (1.0 / self.detection_fps):
-            self.last_detection_time = current_time
+        if self.input_type == "video_file" and self.fps > 0:
+            # Count in video time, so the same frames are detected however fast the computer is
+            frame, last_frame = self.current_frame, self.last_detection_frame
+            if last_frame is not None:
+                if int(frame * self.detection_fps / self.fps) == int(last_frame * self.detection_fps / self.fps):
+                    return False
+                self.detection_interval = abs(frame - last_frame) / self.fps  # Seeking can go back
+            self.last_detection_frame = frame
             return True
-        return False
+            
+        current_time = time.monotonic()
+        if self.last_detection_time is not None:
+            elapsed = current_time - self.last_detection_time
+            if elapsed < 1.0 / self.detection_fps:
+                return False
+            self.detection_interval = elapsed
+        self.last_detection_time = current_time
+        return True
+        
+    def _detect_objects(self, frame):
+        """Detect and track objects, returns rows of [x1, y1, x2, y2, object ID, class ID]"""
+        if self.tracker_config and not self.image_processing_mode:
+            boxes = self.model.track(frame, persist=True, tracker=self.tracker_config, **self.predict_args)[0].boxes
+            if boxes.id is None:  # Nothing is tracked yet
+                return np.empty((0, 6), dtype=int)
+            return torch.cat((boxes.xyxy, boxes.id[:, None], boxes.cls[:, None]), dim=1).cpu().numpy().astype(int)
+            
+        boxes = self.model(frame, **self.predict_args)[0].boxes
+        xyxy, conf, class_ids = boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy()
+        if self.image_processing_mode:
+            # Images are unrelated, so nothing is tracked: every detection counts and gets its own ID
+            object_ids = np.arange(self.next_object_id, self.next_object_id + len(xyxy))
+            self.next_object_id += len(xyxy)
+            return np.column_stack((xyxy, object_ids, class_ids)).astype(int)
+        return self.tracker.update(np.column_stack((xyxy, conf)), class_ids=class_ids).astype(int)
         
     def _crop_and_save_object(self, frame, bbox, class_name, track_id):
         """Crop detected object and save with smart expansion and actual cropping (no padding)"""
@@ -1885,52 +1952,9 @@ class VideoPlayer:
         # Get original frame dimensions
         original_h, original_w = frame.shape[:2]
         
-        # Input scaling for YOLO processing
-        input_w = int(original_w * self.input_scale_factor)
-        input_h = int(original_h * self.input_scale_factor)
-        
-        # Convert frame to GPU tensor for processing
-        if self.device.type == 'cuda':
-            try:
-                # Move frame to GPU and convert to tensor
-                frame_tensor = torch.from_numpy(frame).to(self.device, dtype=torch.float32, non_blocking=True)
-                
-                if self.input_scale_factor != 1.0:
-                    # GPU-based scaling with high-quality interpolation
-                    frame_tensor = frame_tensor.permute(2, 0, 1).unsqueeze(0)  # BHWC -> BCHW
-                    frame_for_yolo = torch.nn.functional.interpolate(
-                        frame_tensor, 
-                        size=(input_h, input_w), 
-                        mode='bicubic',  # High-quality interpolation
-                        align_corners=False
-                    )
-                    frame_for_yolo = frame_for_yolo.squeeze(0).permute(1, 2, 0)  # BCHW -> HWC
-                    frame_for_yolo = frame_for_yolo.cpu().numpy().astype(np.uint8)
-                else:
-                    frame_for_yolo = frame
-                    input_w, input_h = original_w, original_h
-            except Exception as e:
-                if self.status_callback:
-                    self.status_callback(f"GPU scaling failed, falling back to CPU: {e}", "error")
-                # Fallback to CPU scaling
-                if self.input_scale_factor != 1.0:
-                    frame_for_yolo = cv2.resize(frame, (input_w, input_h), 
-                                              interpolation=self.input_interpolation)
-                else:
-                    frame_for_yolo = frame
-                    input_w, input_h = original_w, original_h
-        else:
-            # CPU fallback
-            if self.input_scale_factor != 1.0:
-                frame_for_yolo = cv2.resize(frame, (input_w, input_h), 
-                                          interpolation=self.input_interpolation)
-            else:
-                frame_for_yolo = frame
-                input_w, input_h = original_w, original_h
-            
-        # YOLO inference
+        # YOLO inference and tracking
         try:
-            results = self.model(frame_for_yolo, stream=True, device=self.device, verbose=False)
+            tracks = self._detect_objects(frame)
         except Exception as e:
             if self.status_callback:
                 self.status_callback(f"YOLO inference failed: {e}", "error")
@@ -1939,97 +1963,56 @@ class VideoPlayer:
         detected_classes = []
         filtered_tracks = []  # Store only filtered tracks for drawing
         
-        for res in results:
-            # Filter detections by confidence
-            filtered_indices = (res.boxes.conf > self.confidence_threshold).nonzero(as_tuple=True)[0]
+        # Process tracking results and filter by selected classes
+        for xmin, ymin, xmax, ymax, track_id, class_id in tracks:
+            xmin, ymin, xmax, ymax = max(0, xmin), max(0, ymin), min(original_w, xmax), min(original_h, ymax)
             
-            if filtered_indices.numel() == 0:
-                if not self.image_processing_mode:
-                    self.tracker.update(np.empty((0, 5)), class_ids=np.empty((0,)))
-                continue
-                
-            # Get filtered detections
-            gpu_filtered_boxes_scaled = res.boxes.xyxy[filtered_indices]
-            gpu_filtered_scores = res.boxes.conf[filtered_indices]
-            gpu_filtered_classes = res.boxes.cls[filtered_indices]
-            
-            # Scale bounding boxes back to original frame size
-            scale_x_to_original = original_w / input_w
-            scale_y_to_original = original_h / input_h
-            scale_tensor_to_original = torch.tensor([scale_x_to_original, scale_y_to_original, 
-                                                   scale_x_to_original, scale_y_to_original], 
-                                                  device=self.device, dtype=torch.float32)
-            
-            gpu_filtered_boxes_original_scale = gpu_filtered_boxes_scaled * scale_tensor_to_original
-            
-            # Combine boxes and scores
-            gpu_boxes_with_scores = torch.cat((gpu_filtered_boxes_original_scale, 
-                                             gpu_filtered_scores.unsqueeze(1)), dim=1)
-            
-            # Move to CPU for tracker
-            boxes_for_tracker = gpu_boxes_with_scores.cpu().numpy()
-            class_ids_for_tracker = gpu_filtered_classes.cpu().numpy()
-            
-            if self.image_processing_mode:
-                # Images are unrelated, so nothing is tracked: every detection counts and gets its own ID
-                object_ids = np.arange(self.next_object_id, self.next_object_id + len(boxes_for_tracker))
-                self.next_object_id += len(boxes_for_tracker)
-                tracks = np.column_stack((boxes_for_tracker[:, :4], object_ids, class_ids_for_tracker))
+            # Handle class names dynamically
+            if 0 <= class_id < len(self.CLASS_NAMES):
+                class_name = self.CLASS_NAMES[class_id]
             else:
-                # Update tracker
-                tracks = self.tracker.update(boxes_for_tracker, class_ids=class_ids_for_tracker)
-            tracks = tracks.astype(int)
-            
-            # Process tracking results and filter by selected classes
-            for xmin, ymin, xmax, ymax, track_id, class_id in tracks:
-                xmin, ymin, xmax, ymax = max(0, xmin), max(0, ymin), min(original_w, xmax), min(original_h, ymax)
+                class_name = f"Class_{class_id}" if class_id >= 0 else "Unknown"
                 
-                # Handle class names dynamically
-                if 0 <= class_id < len(self.CLASS_NAMES):
-                    class_name = self.CLASS_NAMES[class_id]
-                else:
-                    class_name = f"Class_{class_id}" if class_id >= 0 else "Unknown"
+            # Check if this class should be processed (filtering)
+            if not self.filter_classes_list or class_name in self.filter_classes_list:
+                # Skip objects that are not selected if only selected objects are tracked
+                if self.track_specific_objects and class_name not in self.track_object_classes:
+                    continue
                     
-                # Check if this class should be processed (filtering)
-                if not self.filter_classes_list or class_name in self.filter_classes_list:
-                    # Skip objects that are not selected if only selected objects are tracked
-                    if self.track_specific_objects and class_name not in self.track_object_classes:
-                        continue
-                        
-                    # Object tracking logic
-                    if self.track_specific_objects and not self.image_processing_mode:
-                        # Check if this is a new object or existing tracked object
-                        if track_id not in self.tracked_objects:
-                            self.tracked_objects[track_id] = {
-                                'class': class_name,
-                                'first_seen': time.time(),
-                                'last_seen': time.time(),
-                                'frames_count': 1
-                            }
-                            if self.status_callback:
-                                self.status_callback(f"Started tracking {class_name} (ID: {track_id})", "info")
-                        else:
-                            # Update existing tracked object
-                            self.tracked_objects[track_id]['last_seen'] = time.time()
-                            self.tracked_objects[track_id]['frames_count'] += 1
+                # Object tracking logic
+                if self.track_specific_objects and not self.image_processing_mode:
+                    # Check if this is a new object or existing tracked object
+                    if track_id not in self.tracked_objects:
+                        self.tracked_objects[track_id] = {
+                            'class': class_name,
+                            'first_seen': time.time(),
+                            'last_seen': time.time(),
+                            'frames_count': 1
+                        }
+                        if self.status_callback:
+                            self.status_callback(f"Started tracking {class_name} (ID: {track_id})", "info")
                     else:
-                        # Normal detection without specific tracking
-                        pass
-                    
-                    detected_classes.append(class_name)
-                    self.detection_count += 1
-                    
-                    # Store filtered track for drawing
-                    filtered_tracks.append((xmin, ymin, xmax, ymax, track_id, class_name))
-                    
-                    # Save cropped object if enabled
-                    if self.save_cropped:
-                        try:
-                            self._crop_and_save_object(frame, (xmin, ymin, xmax, ymax), class_name, track_id)
-                        except Exception as e:
-                            if self.status_callback:
-                                self.status_callback(f"Failed to save crop: {e}", "error")
-        
+                        # Update existing tracked object
+                        self.tracked_objects[track_id]['last_seen'] = time.time()
+                        self.tracked_objects[track_id]['frames_count'] += 1
+                else:
+                    # Normal detection without specific tracking
+                    pass
+                
+                detected_classes.append(class_name)
+                self.detection_count += 1
+                
+                # Store filtered track for drawing
+                filtered_tracks.append((xmin, ymin, xmax, ymax, track_id, class_name))
+                
+                # Save cropped object if enabled
+                if self.save_cropped:
+                    try:
+                        self._crop_and_save_object(frame, (xmin, ymin, xmax, ymax), class_name, track_id)
+                    except Exception as e:
+                        if self.status_callback:
+                            self.status_callback(f"Failed to save crop: {e}", "error")
+    
         # Draw ONLY the filtered bounding boxes (no other classes)
         for xmin, ymin, xmax, ymax, track_id, class_name in filtered_tracks:
             try:
@@ -2065,38 +2048,16 @@ class VideoPlayer:
         if not isinstance(frame, np.ndarray):
             frame = np.array(frame, dtype=np.uint8)
         
-        # Create a copy for overlay to avoid modifying original
-        overlay = frame.copy()
+        # Copy to avoid modifying the original, as a 3-channel image
+        if frame.ndim == 2:
+            result = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        elif frame.shape[2] == 4:
+            result = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        else:
+            result = frame.copy()
         
-        # Ensure overlay has the correct shape and type
-        if len(overlay.shape) != 3 or overlay.shape[2] != 3:
-            # Convert to proper 3-channel format if needed
-            if len(overlay.shape) == 2:
-                overlay = cv2.cvtColor(overlay, cv2.COLOR_GRAY2BGR)
-            elif overlay.shape[2] == 4:
-                overlay = cv2.cvtColor(overlay, cv2.COLOR_BGRA2BGR)
-        
-        # Draw semi-transparent overlay
-        cv2.rectangle(overlay, (0, 0), (500, 400), (0, 0, 0), -1)
-        
-        # Use proper alpha blending
-        alpha = 0.7
-        beta = 0.3
-        gamma = 0
-        
-        # Ensure both arrays have the same shape and type
-        if frame.shape != overlay.shape:
-            frame = cv2.resize(frame, (overlay.shape[1], overlay.shape[0]))
-        
-        # Convert to float32 for blending
-        frame_float = frame.astype(np.float32)
-        overlay_float = overlay.astype(np.float32)
-        
-        # Perform blending
-        blended = cv2.addWeighted(frame_float, beta, overlay_float, alpha, gamma)
-        
-        # Convert back to uint8
-        result = blended.astype(np.uint8)
+        # Darken only the area behind the text, blending the whole frame is slow
+        result[:401, :501] = cv2.convertScaleAbs(result[:401, :501], alpha=0.3)
         
         # Draw information
         y_offset = 30
@@ -2277,31 +2238,9 @@ class VideoPlayer:
             display_w = int(self.frame_width * self.display_scale_factor)
             display_h = int(self.frame_height * self.display_scale_factor)
             
-            # GPU-based display scaling for better quality
-            if self.device.type == 'cuda' and self.display_scale_factor != 1.0:
-                try:
-                    # Convert to GPU tensor for scaling
-                    frame_tensor = torch.from_numpy(processed_frame).to(self.device, dtype=torch.float32, non_blocking=True)
-                    frame_tensor = frame_tensor.permute(2, 0, 1).unsqueeze(0)  # BHWC -> BCHW
-                    
-                    # GPU scaling with high-quality interpolation
-                    display_frame_tensor = torch.nn.functional.interpolate(
-                        frame_tensor, 
-                        size=(display_h, display_w), 
-                        mode='bicubic',  # High-quality interpolation
-                        align_corners=False
-                    )
-                    
-                    # Convert back to CPU numpy array
-                    display_frame = display_frame_tensor.squeeze(0).permute(1, 2, 0).cpu().numpy().astype(np.uint8)
-                except Exception as e:
-                    # Fallback to CPU scaling
-                    display_frame = cv2.resize(processed_frame, (display_w, display_h), 
-                                             interpolation=self.display_interpolation)
-            else:
-                # CPU fallback or no scaling
-                display_frame = cv2.resize(processed_frame, (display_w, display_h), 
-                                         interpolation=self.display_interpolation)
+            # On the CPU, because the window needs the frame there and copying it to the GPU and back takes longer
+            display_frame = cv2.resize(processed_frame, (display_w, display_h), 
+                                       interpolation=self.display_interpolation)
             
             # Store current display frame for pause functionality
             self.current_display_frame = display_frame.copy()
