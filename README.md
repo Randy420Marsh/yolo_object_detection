@@ -21,6 +21,7 @@ The system now supports processing images from folders in addition to video file
 - Automatic image detection and counting
 - Recursive subfolder processing option
 - Consistent processing order (sorted filenames)
+- Every image is processed: the Detection FPS limit and object tracking only apply to video and live sources
 
 **Usage:**
 1. Select "image_folder" as input type
@@ -279,6 +280,10 @@ python validation_suite_v3.py --model yolo11s.pt --image-folder ./test_images --
    - Remote image processing
    - Distributed scaling
    - Cloud GPU acceleration
+
+## Credits
+
+Object tracking uses `sort.py`, based on [SORT: A Simple, Online and Realtime Tracker](https://github.com/abewley/sort) by Alex Bewley (Copyright (C) 2016-2020, GPL-3.0). It was modified for this project to keep the class ID of each tracked object.
 
 ## Conclusion
 
