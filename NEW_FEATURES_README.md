@@ -21,6 +21,7 @@ The system now supports processing images from folders in addition to video file
 - Automatic image detection and counting
 - Recursive subfolder processing option
 - Consistent processing order (sorted filenames)
+- Every image is processed: the Detection FPS limit and object tracking only apply to video and live sources
 
 **Usage:**
 1. Select "image_folder" as input type

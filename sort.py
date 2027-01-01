@@ -14,6 +14,10 @@
 
     You should have received a copy of the GNU General Public License
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+    Original source: https://github.com/abewley/sort
+    Modified in 2025 for yolo_object_detection: trackers keep the class ID of their
+    detections, and sort.update() takes class IDs and returns them with the track IDs.
 """
 from __future__ import print_function
 
