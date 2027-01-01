@@ -22,11 +22,11 @@ fi
 
 # Check if required packages are installed
 echo "Checking required packages..."
-python -c "import torch, cv2, ultralytics, numpy" 2>/dev/null
+python -c "import torch, cv2, ultralytics, numpy, filterpy, scipy, mss, PIL, matplotlib, seaborn" 2>/dev/null
 if [ $? -ne 0 ]; then
     echo "Installing required packages..."
     pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-    pip install ultralytics opencv-python numpy pillow matplotlib seaborn
+    pip install -r requirements.txt
 fi
 
 echo ""
@@ -98,7 +98,7 @@ echo ""
 echo "To test the new features:"
 echo ""
 echo "1. Launch the GUI with image folder support:"
-echo "   python main_v3.py"
+echo "   python main.py"
 echo ""
 echo "2. In the GUI:"
 echo "   - Select 'image_folder' as input type"
@@ -108,7 +108,7 @@ echo "   - Configure scaling options (e.g., 512x512 preprocessing)"
 echo "   - Enable GPU scaling for best performance"
 echo "   - Start detection"
 echo ""
-echo "3. Test the validation suite:"
+echo "3. Test the validation suite (needs a YOLO model file, e.g. yolo11s.pt, in this folder):"
 echo "   python validation_suite_v3.py --model yolo11s.pt --image-folder demo_images --output ./validation_results"
 echo ""
 echo "4. Run the feature test script:"

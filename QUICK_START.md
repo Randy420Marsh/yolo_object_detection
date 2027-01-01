@@ -1,15 +1,17 @@
-# Quick Start Guide - main_v3.py
+# Quick Start Guide - main.py
 
 ## 🚀 Get Started in 3 Steps
 
-### 1. Activate Virtual Environment
+### 1. Create and Activate Virtual Environment
 ```bash
+python -m venv .venv            # first time only
 source .venv/bin/activate
+pip install -r requirements.txt # first time only
 ```
 
 ### 2. Run the Application
 ```bash
-python main_v3.py
+python main.py
 ```
 
 ### 3. Use the GUI
@@ -21,18 +23,19 @@ python main_v3.py
 
 ### ✅ **Input Sources**
 - **Video Files**: MP4, AVI, MOV, MKV
+- **Image Folders**: JPG, PNG, BMP, TIFF, WebP
 - **Display Capture**: Screen recording with mss
 - **RTMP Streams**: Live video feeds
 
 ### ✅ **Detection Settings**
-- **FPS Control**: Set detection rate (0.1 - 60 FPS)
+- **FPS Control**: Set detection rate (0.1 - 60 FPS) for video and live sources, every image in a folder is processed
 - **Confidence**: Adjust detection threshold (0.0 - 1.0)
 - **Crop Modes**: Square, Portrait, Landscape
 - **Class Selection**: Dynamic loading from YOLO models
 
 ### ✅ **Object Tracking**
 - **Sample Detection**: 3-second preview to identify objects
-- **Specific Tracking**: Track only selected objects
+- **Specific Tracking**: Track only selected objects (run Sample Detection first, other objects are not saved)
 - **Real-time Updates**: Live tracking information
 
 ### ✅ **Performance Features**
@@ -93,14 +96,13 @@ python main_v3.py
 ## 🔄 Updates and Maintenance
 - **Code Structure**: Modular design for easy updates
 - **Dependencies**: All packages in virtual environment
-- **Testing**: Run `python test_main_v3.py` to validate
-- **Backup**: Original files preserved as `main_v3_old.py`
+- **Testing**: Run `python test_new_features.py` to validate
 
 ## 📞 Support
-- **Documentation**: See `MAIN_V3_OPTIMIZATION_SUMMARY.md`
-- **Testing**: Use `test_main_v3.py` for validation
+- **Documentation**: See `README.md`
+- **Testing**: Use `validation_suite_v3.py` for benchmarks (see `README.md`)
 - **Code**: Well-commented and structured for debugging
 
 ---
 
-**🎉 You're all set! The new main_v3.py is optimized, tested, and ready for production use.**
+**🎉 You're all set! The new main.py is optimized, tested, and ready for production use.**
