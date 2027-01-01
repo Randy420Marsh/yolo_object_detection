@@ -1087,7 +1087,7 @@ class ValidationSuite:
             
         self._log(f"Performance plots saved to: {plots_dir}")
         
-    def run_validation(self):
+    def run_validation(self, duration=15):
         """Run complete validation suite"""
         try:
             self._log("Starting comprehensive validation suite...")
@@ -1100,12 +1100,12 @@ class ValidationSuite:
             # Run performance tests
             self._log("Running performance tests...")
             for test_config in self.test_configs:
-                self._run_performance_test(test_config)
+                self._run_performance_test(test_config, duration)
                 
             # Run scaling tests
             self._log("Running scaling performance tests...")
             for scaling_config in self.scaling_test_configs:
-                self._run_scaling_test(scaling_config)
+                self._run_scaling_test(scaling_config, duration)
                 
             # Run validation checks
             self._log("Running validation checks...")
@@ -1165,7 +1165,7 @@ def main():
         )
         
         # Run validation
-        suite.run_validation()
+        suite.run_validation(args.duration)
         
         # Cleanup
         suite.cleanup()

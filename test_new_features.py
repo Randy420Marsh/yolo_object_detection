@@ -5,14 +5,21 @@ Test script for the new image folder processing and scaling features
 
 import os
 import sys
+import shutil
+import tempfile
+import time
+import tkinter as tk
 import cv2
 import numpy as np
+import torch
 from pathlib import Path
+from types import SimpleNamespace
 
 # Add the current directory to Python path to import from main
 sys.path.append('.')
 
 # Import the scaling utilities
+import main as app
 from main import (
     calculate_optimal_dimensions, 
     gpu_scale_image, 
@@ -22,8 +29,8 @@ from main import (
 
 def create_test_images():
     """Create test images for testing"""
-    test_dir = Path("./test_images")
-    test_dir.mkdir(exist_ok=True)
+    # Use a temporary folder, it is deleted after the test
+    test_dir = Path(tempfile.mkdtemp(prefix="yolo_test_images_"))
     
     # Create different sized test images
     test_images = [
@@ -104,6 +111,7 @@ def test_gpu_scaling():
             
         except Exception as e:
             print(f"Scaling to {target_w}x{target_h} failed: {e}")
+            raise
 
 def test_image_folder_processing():
     """Test image folder processing functionality"""
@@ -124,18 +132,121 @@ def test_image_folder_processing():
         gui.image_folder_var.set(str(test_dir))
         gui.recursive_subfolders_var.set(False)
         gui._detect_image_files(str(test_dir))
+        gui.root.destroy()
         
         print("Image folder processing test completed successfully!")
         
+    except tk.TclError as e:
+        print(f"Image folder processing test skipped, no display: {e}")
     except Exception as e:
         print(f"Image folder processing test failed: {e}")
+        raise
     
     finally:
         # Cleanup test images
-        import shutil
         if test_dir.exists():
             shutil.rmtree(test_dir)
             print("Cleaned up test images")
+
+class FakeModel:
+    """Stands in for YOLO: finds one person and one car in every image"""
+    names = {0: "person", 1: "car"}
+    
+    def __init__(self, model_path):
+        pass
+    
+    def to(self, device):
+        return self
+    
+    def __call__(self, frame, **kwargs):
+        # The objects move from image to image, as they do in unrelated images
+        h, w = frame.shape[:2]
+        x = int(frame[0, 0, 0]) % 5 * w // 10
+        boxes = torch.tensor([[x, 0, x + w // 10, h // 4], [x, h // 2, x + w // 10, h]], dtype=torch.float32)
+        return [SimpleNamespace(boxes=SimpleNamespace(
+            xyxy=boxes, conf=torch.tensor([0.9, 0.8]), cls=torch.tensor([0.0, 1.0])))]
+
+def test_image_folder_detection():
+    """Test that every image in a folder is detected and that only selected objects are saved"""
+    print("\nTesting image folder detection...")
+    
+    test_dir = Path(tempfile.mkdtemp(prefix="yolo_test_detection_"))
+    original_model, app.YOLO = app.YOLO, FakeModel
+    try:
+        image_dir = test_dir / "images"
+        image_dir.mkdir()
+        for i in range(20):
+            cv2.imwrite(str(image_dir / f"{i:02d}.png"), np.full((200, 200, 3), i, dtype=np.uint8))
+        
+        # Without selection both objects count, with a selection only the selected one
+        for selected, expected in ((None, 40), (["car"], 20)):
+            output_dir = test_dir / f"output_{expected}"
+            player = app.VideoPlayer(str(image_dir), "image_folder", "fake.pt", output_dir=str(output_dir),
+                                     detection_fps=5.0, track_specific_objects=selected is not None,
+                                     track_object_classes=selected)
+            while True:
+                frame, ret = player._get_next_image_frame()
+                if frame is None:
+                    break
+                player._process_frame(frame)
+                player.current_frame += 1
+            
+            crops = [f.name for f in (output_dir / "cropped").iterdir()]
+            frames = list((output_dir / "full").iterdir())
+            print(f"Selected {selected or 'all'}: {len(frames)} images, {len(crops)} objects saved")
+            assert len(frames) == 20, f"{len(frames)} of 20 images were detected"
+            assert len(crops) == expected, f"{len(crops)} objects saved instead of {expected}"
+            assert not selected or all(name.startswith("car_") for name in crops), "Unselected object saved"
+    finally:
+        app.YOLO = original_model
+        shutil.rmtree(test_dir)
+
+def test_stop_does_not_block():
+    """Test that stopping returns at once and that detection can start again afterwards"""
+    print("\nTesting stop and restart...")
+    
+    try:
+        gui = app.DetectionGUI()
+    except tk.TclError as e:
+        print(f"Stop test skipped, no display: {e}")
+        return
+    
+    runs = []
+    
+    def slow_run(settings):
+        runs.append(settings)
+        time.sleep(1.0)
+        gui._call_in_gui(gui._on_detection_finished)
+    
+    def wait_until_finished():
+        deadline = time.time() + 10
+        while gui.detection_running and time.time() < deadline:
+            gui.root.update()
+            time.sleep(0.01)
+        assert not gui.detection_running, "Detection did not finish"
+    
+    test_dir = Path(tempfile.mkdtemp(prefix="yolo_test_stop_"))
+    try:
+        (test_dir / "fake.pt").touch()
+        (test_dir / "fake.mp4").touch()
+        gui.model_path_var.set(str(test_dir / "fake.pt"))
+        gui.video_path_var.set(str(test_dir / "fake.mp4"))
+        gui.output_dir_var.set(str(test_dir / "output"))
+        gui.selected_classes = {"person"}
+        gui._run_detection_with_classes = slow_run
+        
+        for _ in range(2):
+            gui._start_detection()
+            start = time.time()
+            gui._stop_detection()
+            assert time.time() - start < 0.5, "Stop blocked the GUI"
+            wait_until_finished()
+        assert len(runs) == 2, f"{len(runs)} runs instead of 2"
+        print("Stop returned at once and detection started again")
+    finally:
+        gui._on_close()
+        gui.root.mainloop()
+        shutil.rmtree(test_dir)
 
 def main():
     """Main test function"""
@@ -151,6 +262,12 @@ def main():
         
         # Test image folder processing
         test_image_folder_processing()
+        
+        # Test detection in image folders
+        test_image_folder_detection()
+        
+        # Test stopping and restarting
+        test_stop_does_not_block()
         
         print("\n" + "=" * 60)
         print("All tests completed successfully!")
