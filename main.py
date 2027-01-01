@@ -31,7 +31,6 @@ except ImportError:
     ImageTk = None
 
 # Add new imports for image processing and GPU scaling
-import glob
 from pathlib import Path
 import math
 
@@ -127,6 +126,14 @@ def parse_scale_string(scale_str, default_width=512, default_height=512):
     else:
         return default_width, default_height
 
+# Supported image extensions for image folders
+IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp')
+
+def find_image_files(folder, recursive=False):
+    """Find image files in a folder (any case of extension), sorted for a consistent order"""
+    pattern = '**/*' if recursive else '*'
+    return sorted(path for path in Path(folder).glob(pattern) if path.suffix.lower() in IMAGE_EXTENSIONS)
+
 class DetectionGUI:
     def __init__(self):
         self.root = tk.Tk()
@@ -137,10 +144,21 @@ class DetectionGUI:
         # Apply dark theme
         self._apply_dark_theme()
         
-        # Video player instance
-        self.player = None
+        # Detection thread. One thread serves every run, because the OpenCV (Qt)
+        # window only works from the thread that first opened it.
         self.processing_thread = None
+        self.detection_queue = queue.Queue()
+        self.detection_running = False
         self.stop_event = Event()
+        
+        # Worker threads must not touch Tk, they queue GUI updates for the main thread
+        self.gui_queue = queue.Queue()
+        self.sample_thread = None
+        self.closing = False
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        
+        # Object selection variables, filled by sample detection
+        self.object_checkboxes = {}
         
         # Class selection variables
         self.class_checkboxes = {}
@@ -158,7 +176,23 @@ class DetectionGUI:
         self._create_gui()
         self._load_initial_classes()
         self._initialize_preview_capture()
+        self._process_gui_queue()
         
+    def _call_in_gui(self, callback, *args):
+        """Queue a GUI update from a worker thread"""
+        self.gui_queue.put((callback, args))
+        
+    def _process_gui_queue(self):
+        """Run the GUI updates queued by worker threads (main thread only)"""
+        try:
+            for _ in range(100):  # Limited per round so the GUI stays responsive
+                callback, args = self.gui_queue.get_nowait()
+                callback(*args)
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(50, self._process_gui_queue)
+            
     def _apply_dark_theme(self):
         """Apply dark theme to the GUI"""
         style = ttk.Style()
@@ -690,17 +724,7 @@ class DetectionGUI:
     def _detect_image_files(self, folder_path):
         """Detect and count image files in the selected folder"""
         try:
-            image_extensions = ['*.jpg', '*.jpeg', '*.png', '*.bmp', '*.tiff', '*.tif', '*.webp']
-            image_files = []
-            
-            if self.recursive_subfolders_var.get():
-                # Recursive search
-                for ext in image_extensions:
-                    image_files.extend(glob.glob(os.path.join(folder_path, '**', ext), recursive=True))
-            else:
-                # Non-recursive search
-                for ext in image_extensions:
-                    image_files.extend(glob.glob(os.path.join(folder_path, ext)))
+            image_files = find_image_files(folder_path, self.recursive_subfolders_var.get())
             
             if image_files:
                 self._log_status(f"Found {len(image_files)} image files in {folder_path}", "success")
@@ -807,17 +831,17 @@ class DetectionGUI:
             self._log_status("Loading model to get class names...", "info")
             
             # Load model in a separate thread to avoid blocking GUI
-            load_thread = Thread(target=self._load_model_classes_thread)
+            load_thread = Thread(target=self._load_model_classes_thread, args=(self.model_path_var.get(),))
             load_thread.daemon = True
             load_thread.start()
             
         except Exception as e:
             self._log_status(f"Error: {str(e)}", "error")
             
-    def _load_model_classes_thread(self):
+    def _load_model_classes_thread(self, model_path):
         """Load model classes in separate thread"""
         try:
-            model = YOLO(self.model_path_var.get())
+            model = YOLO(model_path)
             class_names = list(model.names.values()) if hasattr(model, 'names') and model.names else []
             
             if not class_names:
@@ -825,18 +849,21 @@ class DetectionGUI:
                 class_names = [f"Class_{i}" for i in range(1000)]
                 
             # Update GUI in main thread
-            self.root.after(0, lambda: self._create_class_checkboxes(class_names))
-            self.root.after(0, lambda: self._log_status(f"Model loaded with {len(class_names)} classes", "success"))
+            self._call_in_gui(self._create_class_checkboxes, class_names)
+            self._call_in_gui(self._log_status, f"Model loaded with {len(class_names)} classes", "success")
             self.model_classes_loaded = True
             
         except Exception as e:
-            self.root.after(0, lambda: self._log_status(f"Error loading model: {str(e)}", "error"))
+            self._call_in_gui(self._log_status, f"Error loading model: {str(e)}", "error")
             
     def _on_track_objects_change(self):
         """Handle track specific objects checkbox change"""
         if self.track_specific_objects_var.get():
             self.object_selection_frame.grid()
-            self._log_status("Object tracking enabled - select objects to track", "info")
+            if self.object_checkboxes:
+                self._log_status("Object tracking enabled - select objects to track", "info")
+            else:
+                self._log_status("Object tracking enabled - run Sample Detection to list the objects to track", "info")
         else:
             self.object_selection_frame.grid_remove()
             self._log_status("Object tracking disabled", "info")
@@ -851,60 +878,91 @@ class DetectionGUI:
             messagebox.showerror("Error", "Please select at least one class to detect!")
             return
             
+        try:
+            confidence_threshold = float(self.confidence_var.get())
+        except ValueError:
+            messagebox.showerror("Error", "Invalid confidence value!")
+            return
+            
+        if self.sample_thread and self.sample_thread.is_alive():
+            self._log_status("Sample detection is already running", "warning")
+            return
+            
         self._log_status("Starting 3-second sample detection...", "info")
         
         # Create output directory
         os.makedirs(self.output_dir_var.get(), exist_ok=True)
         
         # Start sample detection thread
-        sample_thread = Thread(target=self._run_sample_detection)
-        sample_thread.daemon = True
-        sample_thread.start()
+        self.sample_thread = Thread(target=self._run_sample_detection, args=(
+            self.input_type_var.get(), self._get_video_source(), self.model_path_var.get(),
+            confidence_threshold, self.input_scale_var.get(), self.recursive_subfolders_var.get()))
+        self.sample_thread.daemon = True
+        self.sample_thread.start()
         
-    def _run_sample_detection(self):
+    def _get_video_source(self):
+        """Get the source for the selected input type"""
+        input_type = self.input_type_var.get()
+        if input_type == "image_folder":
+            return self.image_folder_var.get()
+        elif input_type == "display_capture":
+            return self.display_var.get()
+        elif input_type == "rtmp_stream":
+            return self.rtmp_url_var.get()
+        return self.video_path_var.get()
+        
+    def _run_sample_detection(self, input_type, video_source, model_path, confidence_threshold,
+                              input_scale, recursive_subfolders):
         """Run sample detection for 3 seconds to identify objects"""
+        cap = None
+        sct = None
         try:
             # Initialize model
-            model = YOLO(self.model_path_var.get())
+            model = YOLO(model_path)
             model.to('cuda' if torch.cuda.is_available() else 'cpu')
             
             # Initialize video source
-            input_type = self.input_type_var.get()
-            if input_type == "video_file":
-                cap = cv2.VideoCapture(self.video_path_var.get())
+            if input_type in ("video_file", "rtmp_stream"):
+                cap = cv2.VideoCapture(video_source)
             elif input_type == "display_capture":
                 # Use mss for display capture
-                with mss.mss() as sct:
-                    monitors = sct.monitors
-                    target_monitor = 1  # Default to primary monitor
-                    if self.display_var.get().isdigit():
-                        target_monitor = int(self.display_var.get())
-                    elif self.display_var.get().startswith(":0."):
-                        target_monitor = int(self.display_var.get().split(".")[1]) + 1
-            elif input_type == "rtmp_stream":
-                cap = cv2.VideoCapture(self.rtmp_url_var.get())
+                sct = mss.mss()
+                monitors = sct.monitors
+                target_monitor = 1  # Default to primary monitor
+                if video_source.isdigit():
+                    target_monitor = int(video_source)
+                elif video_source.startswith(":0."):
+                    target_monitor = int(video_source.split(".")[1]) + 1
+            elif input_type == "image_folder":
+                image_files = iter(find_image_files(video_source, recursive_subfolders))
             else:
-                self.root.after(0, lambda: self._log_status("Unknown input type", "error"))
+                self._call_in_gui(self._log_status, "Unknown input type", "error")
                 return
                 
             # Run detection for 3 seconds
             start_time = time.time()
             detected_objects = set()
             
-            while time.time() - start_time < 3.0:
+            while time.time() - start_time < 3.0 and not self.closing:
                 # Get frame
                 if input_type == "display_capture":
                     screenshot = sct.grab(monitors[target_monitor])
                     frame = np.array(screenshot)
                     if frame.shape[2] == 4:
                         frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                elif input_type == "image_folder":
+                    image_path = next(image_files, None)
+                    if image_path is None:
+                        break
+                    frame = cv2.imread(str(image_path))
+                    if frame is None:
+                        continue
                 else:
                     ret, frame = cap.read()
                     if not ret:
                         break
                         
                 # Scale frame for detection
-                input_scale = self.input_scale_var.get()
                 if input_scale != 1.0:
                     h, w = frame.shape[:2]
                     new_h, new_w = int(h * input_scale), int(w * input_scale)
@@ -920,7 +978,7 @@ class DetectionGUI:
                     if result.boxes is not None:
                         for box in result.boxes:
                             confidence = float(box.conf[0])
-                            if confidence >= float(self.confidence_var.get()):
+                            if confidence >= confidence_threshold:
                                 class_id = int(box.cls[0])
                                 class_name = model.names[class_id]
                                 detected_objects.add(class_name)
@@ -928,17 +986,20 @@ class DetectionGUI:
                 # Small delay
                 time.sleep(0.01)
                 
-            # Cleanup
-            if input_type != "display_capture":
-                cap.release()
-                
             # Update GUI with detected objects
-            self.root.after(0, lambda: self._create_object_checkboxes(list(detected_objects)))
-            self.root.after(0, lambda: self._log_status(f"Sample detection complete. Found {len(detected_objects)} object types: {', '.join(detected_objects)}", "success"))
+            self._call_in_gui(self._create_object_checkboxes, list(detected_objects))
+            self._call_in_gui(self._log_status, f"Sample detection complete. Found {len(detected_objects)} object types: {', '.join(detected_objects)}", "success")
             
         except Exception as e:
-            self.root.after(0, lambda: self._log_status(f"Sample detection error: {str(e)}", "error"))
+            self._call_in_gui(self._log_status, f"Sample detection error: {str(e)}", "error")
             
+        finally:
+            # Cleanup
+            if cap:
+                cap.release()
+            if sct:
+                sct.close()
+                
     def _create_object_checkboxes(self, object_names):
         """Create checkboxes for detected objects"""
         # Clear existing checkboxes
@@ -1117,7 +1178,7 @@ class DetectionGUI:
     def _start_detection(self):
         """Start the detection process"""
         # If already running, stop first
-        if self.processing_thread and self.processing_thread.is_alive():
+        if self.detection_running:
             self._stop_detection()
             return
             
@@ -1133,15 +1194,7 @@ class DetectionGUI:
                 messagebox.showerror("Error", "Image folder not found!")
                 return
             # Check if folder contains images
-            image_extensions = ['*.jpg', '*.jpeg', '*.png', '*.bmp', '*.tiff', '*.tif', '*.webp']
-            image_files = []
-            if self.recursive_subfolders_var.get():
-                for ext in image_extensions:
-                    image_files.extend(glob.glob(os.path.join(self.image_folder_var.get(), '**', ext), recursive=True))
-            else:
-                for ext in image_extensions:
-                    image_files.extend(glob.glob(os.path.join(self.image_folder_var.get(), ext)))
-            if not image_files:
+            if not find_image_files(self.image_folder_var.get(), self.recursive_subfolders_var.get()):
                 messagebox.showerror("Error", "No image files found in the selected folder!")
                 return
         elif input_type == "display_capture":
@@ -1158,15 +1211,20 @@ class DetectionGUI:
             return
             
         try:
-            float(self.detection_fps_var.get())
-            float(self.confidence_var.get())
+            settings = self._get_player_settings()
         except ValueError:
-            messagebox.showerror("Error", "Invalid FPS or confidence values!")
+            messagebox.showerror("Error", "Invalid FPS, confidence or custom dimension values!")
             return
             
         # Check if at least one class is selected
         if not self.selected_classes:
             messagebox.showerror("Error", "Please select at least one class to detect!")
+            return
+            
+        # Check if at least one object is selected when only selected objects are tracked
+        if settings['track_specific_objects'] and not settings['track_object_classes']:
+            messagebox.showerror("Error", "\"Track Only Selected Objects\" is on, but no object is selected. "
+                                 "Run Sample Detection and select at least one object, or turn it off.")
             return
             
         # Create output directory
@@ -1177,96 +1235,93 @@ class DetectionGUI:
         self.progress_var.set("Starting detection...")
         self._log_status("Starting detection process...", "info")
         
-        # Start processing thread
+        # Hand the run to the processing thread
         self.stop_event.clear()
-        self.processing_thread = Thread(target=self._run_detection_with_classes)
-        self.processing_thread.daemon = True
-        self.processing_thread.start()
+        self.detection_running = True
+        self.detection_queue.put(settings)
+        if self.processing_thread is None:
+            self.processing_thread = Thread(target=self._detection_worker)
+            self.processing_thread.daemon = True
+            self.processing_thread.start()
         
     def _stop_detection(self):
-        """Stop the detection process"""
+        """Ask the detection to stop, without waiting for it"""
+        if not self.detection_running or self.stop_event.is_set():
+            return
+            
         self._log_status("Stopping detection process...", "info")
         
-        # Set stop event
+        # The processing thread releases its resources and then calls _on_detection_finished
         self.stop_event.set()
+        self.start_button.config(text="Stopping...", state=tk.DISABLED)
+        self.progress_var.set("Stopping...")
         
-        # Wait for thread to finish with timeout
-        if self.processing_thread and self.processing_thread.is_alive():
-            self.processing_thread.join(timeout=3.0)
-            
-            # Force kill if still alive
-            if self.processing_thread.is_alive():
-                self._log_status("Force stopping detection...", "error")
-                
-        # Reset video player
-        if self.player:
-            try:
-                self.player.stop_video()
-            except:
-                pass
-            self.player = None
-            
-        # Reset processing thread
-        self.processing_thread = None
-        
-        # Reset GUI
-        self.start_button.config(text="Start Detection")
+    def _on_detection_finished(self):
+        """Reset the GUI after a detection run has ended"""
+        self.detection_running = False
+        self.start_button.config(text="Start Detection", state=tk.NORMAL)
         self.progress_var.set("Ready")
         self._log_status("Detection stopped. Ready to start again.", "success")
         
-    def _run_detection_with_classes(self):
-        """Run detection with selected classes"""
+    def _get_player_settings(self):
+        """Read the current settings from the GUI (main thread only)"""
+        return dict(
+            video_source=self._get_video_source(),
+            input_type=self.input_type_var.get(),
+            model_path=self.model_path_var.get(),
+            confidence_threshold=float(self.confidence_var.get()),
+            output_dir=self.output_dir_var.get(),
+            detection_fps=float(self.detection_fps_var.get()),
+            filter_classes=list(self.selected_classes),
+            crop_mode=self.crop_mode_var.get(),
+            save_cropped=self.save_cropped_var.get(),
+            save_frames=self.save_frames_var.get(),
+            input_scale_factor=self.input_scale_var.get(),
+            display_scale_factor=self.display_scale_var.get(),
+            display_source=self.display_var.get(),
+            rtmp_url=self.rtmp_url_var.get(),
+            track_specific_objects=self.track_specific_objects_var.get(),
+            track_object_classes=self._get_selected_track_objects(),
+            preprocess_scale=self.preprocess_scale_var.get(),
+            postprocess_scale=self.postprocess_scale_var.get(),
+            custom_preprocess_dims=(int(self.custom_width_var.get()), int(self.custom_height_var.get())),
+            custom_postprocess_dims=(int(self.custom_post_width_var.get()), int(self.custom_post_height_var.get())),
+            use_gpu_scaling=self.gpu_scaling_var.get(),
+            maintain_aspect_ratio=self.maintain_aspect_var.get(),
+            recursive_subfolders=self.recursive_subfolders_var.get()
+        )
+        
+    def _detection_worker(self):
+        """Run the queued detections one after the other, until None is queued"""
+        while True:
+            settings = self.detection_queue.get()
+            if settings is None:
+                break
+            self._run_detection_with_classes(settings)
+            
+    def _run_detection_with_classes(self, settings):
+        """Run detection with selected classes (processing thread)"""
         try:
             # Create video player with current settings
-            video_source = self.video_path_var.get()
-            if self.input_type_var.get() == "image_folder":
-                video_source = self.image_folder_var.get()
-            elif self.input_type_var.get() == "display_capture":
-                video_source = self.display_var.get()
-            elif self.input_type_var.get() == "rtmp_stream":
-                video_source = self.rtmp_url_var.get()
-                
-            self.player = VideoPlayer(
-                video_source=video_source,
-                input_type=self.input_type_var.get(),
-                model_path=self.model_path_var.get(),
-                confidence_threshold=float(self.confidence_var.get()),
-                output_dir=self.output_dir_var.get(),
-                detection_fps=float(self.detection_fps_var.get()),
-                filter_classes=list(self.selected_classes),
-                crop_mode=self.crop_mode_var.get(),
-                save_cropped=self.save_cropped_var.get(),
-                save_frames=self.save_frames_var.get(),
-                input_scale_factor=self.input_scale_var.get(),
-                display_scale_factor=self.display_scale_var.get(),
-                status_callback=self._log_status,
+            player = VideoPlayer(
+                status_callback=lambda message, tag="info": self._call_in_gui(self._log_status, message, tag),
                 stop_event=self.stop_event,
-                performance_callback=self._update_performance,
-                display_source=self.display_var.get(),
-                rtmp_url=self.rtmp_url_var.get(),
-                track_specific_objects=self.track_specific_objects_var.get(),
-                track_object_classes=self._get_selected_track_objects(),
-                preprocess_scale=self.preprocess_scale_var.get(),
-                postprocess_scale=self.postprocess_scale_var.get(),
-                custom_preprocess_dims=(int(self.custom_width_var.get()), int(self.custom_height_var.get())),
-                custom_postprocess_dims=(int(self.custom_post_width_var.get()), int(self.custom_post_height_var.get())),
-                use_gpu_scaling=self.gpu_scaling_var.get(),
-                maintain_aspect_ratio=self.maintain_aspect_var.get(),
-                recursive_subfolders=self.recursive_subfolders_var.get()
+                performance_callback=lambda fps, ms: self._call_in_gui(self._update_performance, fps, ms),
+                **settings
             )
             
             # Run detection
-            self.player.run()
+            player.run()
             
         except Exception as e:
-            self._log_status(f"Error during detection: {str(e)}", "error")
-            # Schedule GUI update in main thread
-            self.root.after(0, self._stop_detection)
+            self._call_in_gui(self._log_status, f"Error during detection: {str(e)}", "error")
+        finally:
+            self._call_in_gui(self._on_detection_finished)
             
     def _update_performance(self, fps, inference_time):
         """Update performance display"""
-        self.root.after(0, lambda: self.fps_label.config(text=f"Current FPS: {fps:.1f}"))
-        self.root.after(0, lambda: self.inference_label.config(text=f"Avg Inference: {inference_time:.1f} ms"))
+        self.fps_label.config(text=f"Current FPS: {fps:.1f}")
+        self.inference_label.config(text=f"Avg Inference: {inference_time:.1f} ms")
         
         # Store performance data
         self.performance_data['fps_history'].append(fps)
@@ -1300,13 +1355,33 @@ class DetectionGUI:
         else:
             self.custom_preprocess_frame.grid_remove()
             
+    def _on_close(self):
+        """Close the window once the worker threads have released their resources"""
+        if self.closing:
+            return
+        self.closing = True
+        
+        # Stop preview if running
+        self.preview_play_var.set(False)
+        
+        # Stop any running detection and end the processing thread
+        self.stop_event.set()
+        self.detection_queue.put(None)
+        
+        self.root.withdraw()
+        self._destroy_when_stopped(time.time() + 5.0)
+        
+    def _destroy_when_stopped(self, deadline):
+        """Destroy the window when the worker threads have ended, or at the deadline"""
+        threads = (self.processing_thread, self.sample_thread)
+        if any(thread and thread.is_alive() for thread in threads) and time.time() < deadline:
+            self.root.after(50, self._destroy_when_stopped, deadline)
+        else:
+            self.root.destroy()
+            
     def _cleanup_gui(self):
         """Clean up GUI resources to prevent segmentation faults"""
         try:
-            # Stop preview if running
-            if hasattr(self, 'preview_play_var'):
-                self.preview_play_var.set(False)
-                
             # Close preview capture
             if hasattr(self, 'preview_cap') and self.preview_cap:
                 try:
@@ -1318,27 +1393,14 @@ class DetectionGUI:
             # Stop any running detection
             if self.processing_thread and self.processing_thread.is_alive():
                 self.stop_event.set()
+                self.detection_queue.put(None)
                 self.processing_thread.join(timeout=2.0)
                 
-            # Clean up video player
-            if self.player:
-                try:
-                    self.player.is_playing = False
-                    self.player.is_paused = False
-                except:
-                    pass
-                    
             # Force garbage collection
             gc.collect()
             
         except Exception as e:
             print(f"GUI cleanup error: {e}")
-            
-        # Ensure OpenCV windows are closed
-        try:
-            cv2.destroyAllWindows()
-        except:
-            pass
             
     def run(self):
         """Start the GUI main loop"""
@@ -1390,6 +1452,7 @@ class VideoPlayer:
         self.image_files = []
         self.current_image_index = 0
         self.image_processing_mode = input_type == "image_folder"
+        self.next_object_id = 1  # Object IDs for images, which are not tracked
         
         # Object tracking
         self.track_specific_objects = track_specific_objects
@@ -1666,6 +1729,10 @@ class VideoPlayer:
         
     def _should_process_detection(self):
         """Check if we should process detection based on FPS limit"""
+        # The limit is for video and live sources, every image in a folder is processed
+        if self.image_processing_mode:
+            return True
+            
         current_time = time.time()
         if current_time - self.last_detection_time >= (1.0 / self.detection_fps):
             self.last_detection_time = current_time
@@ -1877,8 +1944,8 @@ class VideoPlayer:
             filtered_indices = (res.boxes.conf > self.confidence_threshold).nonzero(as_tuple=True)[0]
             
             if filtered_indices.numel() == 0:
-                tracks = self.tracker.update(np.empty((0, 5)), class_ids=np.empty((0,)))
-                tracks = tracks.astype(int)
+                if not self.image_processing_mode:
+                    self.tracker.update(np.empty((0, 5)), class_ids=np.empty((0,)))
                 continue
                 
             # Get filtered detections
@@ -1903,8 +1970,14 @@ class VideoPlayer:
             boxes_for_tracker = gpu_boxes_with_scores.cpu().numpy()
             class_ids_for_tracker = gpu_filtered_classes.cpu().numpy()
             
-            # Update tracker
-            tracks = self.tracker.update(boxes_for_tracker, class_ids=class_ids_for_tracker)
+            if self.image_processing_mode:
+                # Images are unrelated, so nothing is tracked: every detection counts and gets its own ID
+                object_ids = np.arange(self.next_object_id, self.next_object_id + len(boxes_for_tracker))
+                self.next_object_id += len(boxes_for_tracker)
+                tracks = np.column_stack((boxes_for_tracker[:, :4], object_ids, class_ids_for_tracker))
+            else:
+                # Update tracker
+                tracks = self.tracker.update(boxes_for_tracker, class_ids=class_ids_for_tracker)
             tracks = tracks.astype(int)
             
             # Process tracking results and filter by selected classes
@@ -1919,24 +1992,26 @@ class VideoPlayer:
                     
                 # Check if this class should be processed (filtering)
                 if not self.filter_classes_list or class_name in self.filter_classes_list:
+                    # Skip objects that are not selected if only selected objects are tracked
+                    if self.track_specific_objects and class_name not in self.track_object_classes:
+                        continue
+                        
                     # Object tracking logic
-                    if self.track_specific_objects and self.track_object_classes:
-                        # Only track specific objects if tracking is enabled
-                        if class_name in self.track_object_classes:
-                            # Check if this is a new object or existing tracked object
-                            if track_id not in self.tracked_objects:
-                                self.tracked_objects[track_id] = {
-                                    'class': class_name,
-                                    'first_seen': time.time(),
-                                    'last_seen': time.time(),
-                                    'frames_count': 1
-                                }
-                                if self.status_callback:
-                                    self.status_callback(f"Started tracking {class_name} (ID: {track_id})", "info")
-                            else:
-                                # Update existing tracked object
-                                self.tracked_objects[track_id]['last_seen'] = time.time()
-                                self.tracked_objects[track_id]['frames_count'] += 1
+                    if self.track_specific_objects and not self.image_processing_mode:
+                        # Check if this is a new object or existing tracked object
+                        if track_id not in self.tracked_objects:
+                            self.tracked_objects[track_id] = {
+                                'class': class_name,
+                                'first_seen': time.time(),
+                                'last_seen': time.time(),
+                                'frames_count': 1
+                            }
+                            if self.status_callback:
+                                self.status_callback(f"Started tracking {class_name} (ID: {track_id})", "info")
+                        else:
+                            # Update existing tracked object
+                            self.tracked_objects[track_id]['last_seen'] = time.time()
+                            self.tracked_objects[track_id]['frames_count'] += 1
                     else:
                         # Normal detection without specific tracking
                         pass
@@ -2120,6 +2195,13 @@ class VideoPlayer:
         return result
         
     def run(self):
+        """Run the main video processing loop and always release its resources"""
+        try:
+            self._run_loop()
+        finally:
+            self._cleanup()
+            
+    def _run_loop(self):
         """Main video processing loop"""
         cv2.namedWindow("YOLO Detection v3", cv2.WINDOW_NORMAL)
         cv2.resizeWindow("YOLO Detection v3", 1280, 720)
@@ -2238,7 +2320,8 @@ class VideoPlayer:
             if not self._handle_key(key):
                 break
                 
-        # Cleanup
+    def _cleanup(self):
+        """Release capture and window (called by the thread that created them)"""
         try:
             # Stop any ongoing operations first
             self.is_playing = False
@@ -2339,7 +2422,7 @@ class VideoPlayer:
             else:
                 if self.status_callback:
                     self.status_callback("Seeking not available for live sources", "info")
-        elif key == ord('s') or key == 84:  # Down arrow
+        elif key == 84:  # Down arrow (S is Stop)
             if self.total_frames != float('inf'):
                 self.seek_to_frame(min(self.total_frames - 1, self.current_frame + int(self.fps)))
             else:
@@ -2353,7 +2436,10 @@ class VideoPlayer:
         with self.lock:
             # Only allow seeking for video files with finite frames
             if self.total_frames != float('inf') and 0 <= frame_number < self.total_frames:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+                if self.image_processing_mode:
+                    self.current_image_index = frame_number
+                else:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
                 self.current_frame = frame_number
                 self.seek_position = frame_number / self.total_frames
             elif self.total_frames == float('inf'):
@@ -2367,15 +2453,6 @@ class VideoPlayer:
     def stop_video(self):
         """Stop video playback"""
         self.is_playing = False
-        # Reset state for potential restart
-        self.current_frame = 0
-        self.detection_count = 0
-        self.saved_crops = 0
-        self.saved_frames = 0
-        self.frame_times.clear()
-        self.avg_inference_time = 0
-        self.current_fps = 0
-        self.last_detection_time = 0
 
     def _initialize_image_folder(self):
         """Initialize image folder processing"""
@@ -2386,21 +2463,8 @@ class VideoPlayer:
                     self.status_callback(f"Image folder {self.video_source} does not exist", "error")
                 return False
             
-            # Define supported image extensions
-            image_extensions = ['*.jpg', '*.jpeg', '*.png', '*.bmp', '*.tiff', '*.tif', '*.webp']
-            
-            # Collect image files
-            if self.recursive_subfolders:
-                # Recursive search
-                for ext in image_extensions:
-                    self.image_files.extend(folder_path.glob(f"**/{ext}"))
-            else:
-                # Non-recursive search
-                for ext in image_extensions:
-                    self.image_files.extend(folder_path.glob(ext))
-            
-            # Sort files for consistent processing order
-            self.image_files.sort()
+            # Collect image files, sorted for consistent processing order
+            self.image_files = find_image_files(folder_path, self.recursive_subfolders)
             
             if not self.image_files:
                 if self.status_callback:
@@ -2414,9 +2478,9 @@ class VideoPlayer:
                 if self.status_callback:
                     self.status_callback(f"Image dimensions: {self.frame_width}x{self.frame_height}", "info")
             else:
+                # Skipped later like any other unreadable image
                 if self.status_callback:
-                    self.status_callback(f"Failed to read first image: {self.image_files[0]}", "error")
-                return False
+                    self.status_callback(f"Failed to read first image: {self.image_files[0]}", "warning")
             
             if self.status_callback:
                 self.status_callback(f"Successfully initialized image folder with {len(self.image_files)} images", "success")
