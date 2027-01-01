@@ -33,11 +33,29 @@ The system now supports processing images from folders in addition to video file
 
 When enabled, the system will search for images in all subfolders recursively, making it easy to process large image collections organized in multiple directories.
 
+## Detection and Tracking
+
+- **Detection Size** (Auto, 640, 960, 1280): the size YOLO looks at each frame in. Auto reads the size the loaded model was trained at. A larger size can find more small and distant objects, but takes longer. It replaces Input Scale, which made no detection faster: YOLO resized every frame to 640 anyway.
+- **Tracker**: the Ultralytics Tracker compares movement and appearance, so objects keep their ID more often when they are hidden or move fast. SORT is still there, and is used when the installed Ultralytics is too old (`pip install -U ultralytics`).
+- **Detection FPS** counts in video time for video files, so the same frames are detected on a slow and on a fast computer.
+- Any YOLO detection model works. `yolo26s.pt` is a newer general model of about the same size as `yolo11s.pt`.
+
+Measured on 10 street videos from the KITTI tracking benchmark (1,350 frames) with `yolo11s.pt`, 5 detections per second and confidence 0.3, on a CPU. HOTA scores detection and tracking together, IDF1 how well objects keep their ID, higher is better:
+
+| Tracker, detection size | People HOTA / IDF1 | Cars HOTA / IDF1 |
+|---|---|---|
+| SORT, 640 (before) | 42.5 / 61.1 | 57.4 / 70.5 |
+| DeepSORT, 640 | 42.6 / 61.0 | 57.9 / 70.3 |
+| ByteTrack, 640 | 42.5 / 57.5 | 61.0 / 78.4 |
+| BoT-SORT with appearance, 640 | 46.8 / 63.7 | 64.6 / 80.3 |
+| **Ultralytics Tracker, 640** | **49.5 / 68.4** | **69.2 / 84.1** |
+| **Ultralytics Tracker, 960** | **54.5 / 72.7** | **72.0 / 86.3** |
+
 ## Advanced Scaling System
 
 ### 1. Preprocessing Scaling
 
-Scale images before YOLO detection for optimal performance:
+Scale images from a folder before detection. Shrinking hides small objects, so this is off (`none`) by default:
 
 **Preset Options:**
 - `512x512` - Square format, good for general detection
@@ -50,7 +68,7 @@ Scale images before YOLO detection for optimal performance:
 
 ### 2. Postprocessing Scaling
 
-Scale output images after detection:
+Scale the picture shown in the detection window, off (`original`) by default:
 
 **Preset Options:**
 - `512x512` - Standard square output
@@ -283,7 +301,7 @@ python validation_suite_v3.py --model yolo11s.pt --image-folder ./test_images --
 
 ## Credits
 
-Object tracking uses `sort.py`, based on [SORT: A Simple, Online and Realtime Tracker](https://github.com/abewley/sort) by Alex Bewley (Copyright (C) 2016-2020, GPL-3.0). It was modified for this project to keep the class ID of each tracked object.
+Object tracking uses the [Ultralytics Tracker](https://docs.ultralytics.com/modes/track) (AGPL-3.0) or `sort.py`, based on [SORT: A Simple, Online and Realtime Tracker](https://github.com/abewley/sort) by Alex Bewley (Copyright (C) 2016-2020, GPL-3.0). It was modified for this project to keep the class ID of each tracked object.
 
 ## Conclusion
 

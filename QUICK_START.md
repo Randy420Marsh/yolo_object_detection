@@ -39,14 +39,14 @@ python main.py
 - **Real-time Updates**: Live tracking information
 
 ### ✅ **Performance Features**
-- **GPU Acceleration**: Full RTX 2070S optimization
+- **GPU Acceleration**: NVIDIA GPU with half precision
 - **Real-time Monitoring**: FPS and inference time display
 - **Memory Efficient**: Optimized GPU memory usage
 
 ## 🔧 Configuration Tips
 
 ### For Best Performance
-1. **Input Scale**: Use 0.5 for 4K videos (faster processing)
+1. **Detection Size**: Auto uses the size your model was trained at, a larger one can find more small objects
 2. **Detection FPS**: Start with 5.0 FPS, adjust as needed
 3. **Confidence**: 0.3-0.5 for balanced accuracy/speed
 4. **Crop Mode**: Square for consistent output sizes
@@ -83,15 +83,9 @@ python main.py
 4. **Display Capture**: Ensure X11 forwarding if using SSH
 
 ### Performance Issues
-1. **Low FPS**: Reduce input scale or detection FPS
+1. **Low FPS**: Reduce detection size or detection FPS
 2. **High Memory**: Lower GPU memory fraction in code
-3. **Slow Inference**: Check if TensorRT optimizations are enabled
-
-## 📊 Expected Performance (RTX 2070S)
-- **4K Video**: 30-50 FPS with 0.5 input scale
-- **1080p Video**: 60-80 FPS with 1.0 input scale
-- **Display Capture**: 25-30 FPS real-time
-- **Memory Usage**: 6-8 GB GPU memory
+3. **Slow Inference**: Check that the log says `Using device: cuda`
 
 ## 🔄 Updates and Maintenance
 - **Code Structure**: Modular design for easy updates

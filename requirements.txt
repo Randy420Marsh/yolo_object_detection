@@ -7,7 +7,7 @@ Pillow
 psutil
 scipy
 seaborn
-ultralytics
+ultralytics>=8.4.271
 opencv-contrib-python
 filterpy
 mss

@@ -151,12 +151,25 @@ def test_image_folder_processing():
 class FakeModel:
     """Stands in for YOLO: finds one person and one car in every image"""
     names = {0: "person", 1: "car"}
+    overrides = {"imgsz": 1024}  # Trained at this size
     
     def __init__(self, model_path):
         pass
     
     def to(self, device):
         return self
+    
+    def add_callback(self, event, callback):
+        self.callback = callback
+    
+    def track(self, frame, **kwargs):
+        """Like YOLO.track: runs the callback before tracking and returns boxes with IDs"""
+        predictor = SimpleNamespace(dataset=SimpleNamespace())
+        self.callback(predictor)
+        self.calls = getattr(self, "calls", []) + [(predictor.dataset.fps, kwargs)]
+        result = self(frame)[0]
+        result.boxes.id = torch.tensor([1.0, 2.0])
+        return [result]
     
     def __call__(self, frame, **kwargs):
         # The objects move from image to image, as they do in unrelated images
@@ -199,6 +212,53 @@ def test_image_folder_detection():
             assert not selected or all(name.startswith("car_") for name in crops), "Unselected object saved"
     finally:
         app.YOLO = original_model
+        shutil.rmtree(test_dir)
+
+def test_video_tracking():
+    """Test detection in video time and the choice of tracker"""
+    print("\nTesting video tracking...")
+    
+    test_dir = Path(tempfile.mkdtemp(prefix="yolo_test_tracking_"))
+    original_model, app.YOLO = app.YOLO, FakeModel
+    original_available = app.tracker_available
+    try:
+        video = str(test_dir / "video.mp4")
+        writer = cv2.VideoWriter(video, cv2.VideoWriter_fourcc(*"mp4v"), 30, (200, 200))
+        for i in range(60):
+            writer.write(np.full((200, 200, 3), 100, dtype=np.uint8))
+        writer.release()
+        
+        def play(**settings):
+            player = app.VideoPlayer(video, "video_file", "fake.pt", output_dir=str(test_dir / "output"),
+                                     detection_fps=5.0, save_cropped=False, save_frames=False, **settings)
+            while True:
+                ret, frame = player.cap.read()
+                if not ret:
+                    break
+                player._process_frame(frame)
+                player.current_frame += 1
+            player.cap.release()
+            return player
+        
+        # 2 seconds of video at 5 detections per second, however fast the computer is
+        player = play()
+        calls = player.model.calls
+        assert len(calls) == 10, f"{len(calls)} detections instead of 10"
+        assert all(abs(fps - 5.0) < 0.01 for fps, _ in calls), "The tracker got the wrong time between detections"
+        assert all(args["imgsz"] == 1024 and args["tracker"] == "ultralytics-tracker.yaml" for _, args in calls)
+        
+        # A selected size wins over the trained one
+        assert all(args["imgsz"] == 960 for _, args in play(detection_size="960").model.calls)
+        assert app.get_detection_size(SimpleNamespace(overrides={})) == 640, "No default size"
+        
+        # SORT when selected, and when the installed Ultralytics does not have the newer tracker
+        assert play(tracker_name="SORT").tracker is not None
+        app.tracker_available = lambda name: name == "SORT"
+        player = play()
+        assert player.tracker_name == "SORT" and player.detection_count > 0, "No fallback to SORT"
+        print("10 detections in 2 seconds of video, both trackers work")
+    finally:
+        app.YOLO, app.tracker_available = original_model, original_available
         shutil.rmtree(test_dir)
 
 def test_stop_does_not_block():
@@ -265,6 +325,9 @@ def main():
         
         # Test detection in image folders
         test_image_folder_detection()
+        
+        # Test tracking in videos
+        test_video_tracking()
         
         # Test stopping and restarting
         test_stop_does_not_block()
